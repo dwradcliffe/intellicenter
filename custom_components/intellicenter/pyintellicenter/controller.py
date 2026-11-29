@@ -184,9 +184,20 @@ class BaseController:
             msg_id = self._protocol.sendCmd(cmd, extra)
             self._requests[msg_id] = future
         elif future:
-            future.setException(Exception("controller disconnected"))
+            future.set_exception(Exception("controller disconnected"))
 
         return future
+
+    def sendKeepalive(self) -> None:
+        """Send a small request whose only purpose is to get a response back."""
+        self.sendCmd(
+            "GetParamList",
+            {
+                "condition": f"{OBJTYP_ATTR}={SYSTEM_TYPE}",
+                "objectList": [{"objnam": "INCR", "keys": [MODE_ATTR]}],
+            },
+            waitForResponse=False,
+        )
 
     def requestChanges(
         self, objnam: str, changes: dict, waitForResponse=True

@@ -19,9 +19,16 @@ class ICProtocol(asyncio.Protocol):
     - receiving data from the transport and combining it into a proper json object
     - managing a 'only-one-request-out-one-the-wire' policy
     this is more a "works better that way" thand a real requirement as far as know
-    - sending regular (every 10s) 'ping' requests and closing the connection if 'pong'
-    replies are not received fast enough (we allow 2 outstanding which is generous)
+    - detecting a dead connection: if nothing has been received for
+    KEEPALIVE_INTERVAL seconds, a small request is sent, and if nothing at all
+    arrives within KEEPALIVE_TIMEOUT seconds after it the transport is aborted
+    so the controller's connection_lost/reconnect logic can take over
     """
+
+    # seconds of silence before probing the connection
+    KEEPALIVE_INTERVAL = 60
+    # seconds to wait for any data after a probe before giving up on the connection
+    KEEPALIVE_TIMEOUT = 30
 
     def __init__(self, controller):
         """Initialize a protocol for a IntelliCenter system."""
@@ -44,11 +51,20 @@ class ICProtocol(asyncio.Protocol):
         # and the number of unacknowledgged ping issued
         self._num_unacked_pings = 0
 
+        # loop time at which data was last received, and the keepalive task
+        self._last_received = 0.0
+        self._keepalive_task = None
+
     def connection_made(self, transport):
         """Handle the callback for a successful connection."""
 
         self._transport = transport
         self._msgID = 1
+
+        # a half-open TCP connection (e.g. the IntelliCenter dropped off the network
+        # or rebooted) never reports connection_lost on its own, so watch for silence
+        self._last_received = asyncio.get_running_loop().time()
+        self._keepalive_task = asyncio.create_task(self._keepalive())
 
         # and notify our controller that we are ready!
         self._controller.connection_made(self, transport)
@@ -56,10 +72,16 @@ class ICProtocol(asyncio.Protocol):
     def connection_lost(self, exc):
         """Handle the callback for connection lost."""
 
+        if self._keepalive_task:
+            self._keepalive_task.cancel()
+            self._keepalive_task = None
+
         self._controller.connection_lost(exc)
 
     def data_received(self, data) -> None:
         """Handle the callback for data received."""
+
+        self._last_received = asyncio.get_running_loop().time()
 
         data = data.decode()
         _LOGGER.debug(f"PROTOCOL: received from transport: {data}")
@@ -171,3 +193,34 @@ class ICProtocol(asyncio.Protocol):
 
         except Exception as err:
             _LOGGER.error(f"PROTOCOL: exception while receiving message {err}")
+
+    async def _keepalive(self) -> None:
+        """Abort the connection if the IntelliCenter stops talking to us.
+
+        The original heartbeat sent a raw 'ping' and waited for 'pong', but
+        IntelliCenter (seen on IC 1.064) answers that with a 400 ParseError and
+        never sends 'pong', which is why it was removed. The probe is the same
+        small request used at startup instead, and any data received counts as
+        a sign of life.
+        """
+        loop = asyncio.get_running_loop()
+        while True:
+            await asyncio.sleep(self.KEEPALIVE_INTERVAL)
+            if loop.time() - self._last_received < self.KEEPALIVE_INTERVAL:
+                continue
+
+            probe_sent = loop.time()
+            _LOGGER.debug("PROTOCOL: connection idle, sending keepalive probe")
+            self._controller.sendKeepalive()
+
+            await asyncio.sleep(self.KEEPALIVE_TIMEOUT)
+            if self._last_received < probe_sent:
+                _LOGGER.warning(
+                    "PROTOCOL: nothing received from IntelliCenter for %ss, aborting connection",
+                    self.KEEPALIVE_INTERVAL + self.KEEPALIVE_TIMEOUT,
+                )
+                # abort rather than close: close() waits to flush the write buffer,
+                # which never happens on a dead connection
+                self._keepalive_task = None
+                self._transport.abort()
+                return
