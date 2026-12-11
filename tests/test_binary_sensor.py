@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from custom_components.intellicenter.binary_sensor import (
     HeaterBinarySensor,
     PoolBinarySensor,
@@ -119,3 +121,45 @@ def test_heater_binary_sensor_is_updated_checks_tracked_bodies(
     assert sensor.isUpdated({"B1202": {"HTMODE": "1"}})
     assert not sensor.isUpdated({"B1101": {"SNAME": "x"}})
     assert not sensor.isUpdated({"OTHER": {"STATUS": "ON"}})
+
+
+@pytest.mark.parametrize(
+    ("status", "heater", "heat_mode", "second_heater_body", "expected"),
+    [
+        ("OFF", "00000", "0", None, False),
+        ("ON", "00000", "1", None, True),
+        ("ON", "H0001", "1", None, True),
+        ("ON", "00000", "0", None, False),
+        ("OFF", "00000", "1", None, False),
+        ("ON", "00000", None, None, False),
+        ("ON", "00000", "1", "B1202", False),
+        ("ON", "00000", "1", "B1101", True),
+        ("ON", "H0002", "1", "B1202", False),
+        ("ON", "H0001", "2", "B1202", True),
+        ("ON", "00000", "2", None, False),
+    ],
+)
+async def test_heater_manual_heat(
+    hass, mock_config_entry, setup_integration, pool_model,
+    status, heater, heat_mode, second_heater_body, expected,
+):
+    """Replay the issue #11 states and guard against ambiguous attribution."""
+    pool_model.addObject(
+        "H0001", {"OBJTYP": "HEATER", "SNAME": "Heat", "BODY": "B1101 B1202"}
+    )
+    if second_heater_body:
+        pool_model.addObject(
+            "H0002", {"OBJTYP": "HEATER", "SNAME": "Other", "BODY": second_heater_body}
+        )
+    pool_model.addObject(
+        "B1101", {"OBJTYP": "BODY", "STATUS": "OFF", "HEATER": "00000", "HTMODE": "0"}
+    )
+    properties = {"OBJTYP": "BODY", "STATUS": status, "HEATER": heater}
+    if heat_mode is not None:
+        properties["HTMODE"] = heat_mode
+    pool_model.addObject("B1202", properties)
+
+    sensors = await _run_setup(hass, mock_config_entry)
+    assert sensors[0].is_on is expected
+    if second_heater_body and heater == "00000":
+        assert sensors[1].is_on is False

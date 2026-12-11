@@ -6,6 +6,7 @@ from custom_components.intellicenter.pyintellicenter.attributes import (
     BODY_ATTR,
     CIRCUIT_TYPE,
     HEATER_TYPE,
+    NULL_OBJNAM,
 )
 from custom_components.intellicenter.water_heater import HEATER_ATTR, HTMODE_ATTR
 
@@ -104,7 +105,7 @@ class HeaterBinarySensor(PoolEntity, BinarySensorEntity):
     ):
         """Initialize."""
         super().__init__(entry, controller, poolObject, **kwargs)
-        self._bodies = set(poolObject[BODY_ATTR].split(" "))
+        self._bodies = set((poolObject[BODY_ATTR] or "").split())
         self._attr_icon = "mdi:fire-circle"
 
     @property
@@ -112,12 +113,24 @@ class HeaterBinarySensor(PoolEntity, BinarySensorEntity):
         """Return true if sensor is on."""
         for bodyObjnam in self._bodies:
             body = self._controller.model[bodyObjnam]
-            if (
-                body[STATUS_ATTR] == "ON"
-                and body[HEATER_ATTR] == self._poolObject.objnam
-                and body[HTMODE_ATTR] != "0"
-            ):
+            if body is None or body[STATUS_ATTR] != "ON":
+                continue
+            heat_mode = body[HTMODE_ATTR]
+            if not heat_mode or heat_mode == "0":
+                continue
+            if body[HEATER_ATTR] == self._poolObject.objnam:
                 return True
+
+            # Manual Heat can report active heating without a selected heater
+            # (issue #11). Attribute it only when the heater is unambiguous.
+            if body[HEATER_ATTR] == NULL_OBJNAM and heat_mode == "1":
+                eligible = [
+                    heater.objnam
+                    for heater in self._controller.model.getByType(HEATER_TYPE)
+                    if bodyObjnam in (heater[BODY_ATTR] or "").split()
+                ]
+                if eligible == [self._poolObject.objnam]:
+                    return True
         return False
 
     def isUpdated(self, updates: dict[str, dict[str, str]]) -> bool:
